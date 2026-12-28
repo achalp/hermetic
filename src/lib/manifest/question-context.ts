@@ -275,6 +275,7 @@ export async function buildManifestWasmAliases(
           allowlist,
           ...(runId ? { runId } : {}),
           budgetBytes: mult * budgetForFile(sizeBytes),
+          sizeBytes,
         })
       );
       aliases.push(...fileAliases);

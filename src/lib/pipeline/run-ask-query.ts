@@ -467,6 +467,7 @@ export async function runAskQuery(args: RunAskQueryArgs): Promise<void> {
               allowlist: deriveAllowedEgressHosts(stored.remoteParquetUrl!, stored.remoteCreds),
               ...(getRunId() ? { runId: getRunId()! } : {}),
               budgetBytes: budgetForFile(sizeBytes),
+              sizeBytes,
             })
           );
           wasmDuckDbAliases = aliases;

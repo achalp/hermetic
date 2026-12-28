@@ -44,6 +44,19 @@ export interface RemoteRangeSource {
   expiresAt?: number;
   /** Total bytes this token may serve across all requests. */
   budgetBytes: number;
+  /**
+   * The object's exact size, when the HOST already learned it from a listing
+   * (every multi-file source enumerates before it registers). The route then
+   * answers DuckDB's size probe from this value with no upstream request.
+   *
+   * Why it matters (#249): with `allowFullHTTPReads: false`, duckdb-wasm reads
+   * any non-206 reply to its HEAD probe as a ZERO-byte file. One failed probe out
+   * of 512 Overture parts surfaced as "too small to be a Parquet file", which
+   * names the file but not the cause. A known size cannot fail that way, and it
+   * also saves one sequential round trip per file. Host-supplied only, never
+   * read from the worker, so it adds no new channel.
+   */
+  sizeBytes?: number;
 }
 
 export interface RangeRegistry {

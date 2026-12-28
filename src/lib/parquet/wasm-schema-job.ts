@@ -107,7 +107,13 @@ export async function prepareWasmRemoteSchemaJob(args: {
       throw new Error("No Parquet files found under that prefix.");
     }
     aliases = buildHiveAliases(objects, host, (url, sizeBytes) =>
-      registry.register({ url, allowlist, budgetBytes: budgetForFile(sizeBytes), expiresAt })
+      registry.register({
+        url,
+        allowlist,
+        budgetBytes: budgetForFile(sizeBytes),
+        sizeBytes,
+        expiresAt,
+      })
     );
     logger.info("WASM connect: enumerated remote source for schema", {
       files: aliases.length,
