@@ -226,6 +226,8 @@ describe("prepareWasmRemoteSchemaJob", () => {
     expect(register).toHaveBeenCalledTimes(2);
     // A prefix-scoped token would let the worker name files it was never granted.
     expect(register.mock.calls[0]![0].url).toContain("part-0.parquet");
+    // The listing's size rides on the token, so the size probe never goes upstream (#249).
+    expect(register.mock.calls.map((c) => c[0].sizeBytes)).toEqual([100, 200]);
     expect(job.request.duckdb!.aliases).toHaveLength(2);
     expect(lease.tokens).toEqual(["tok1", "tok2"]);
   });

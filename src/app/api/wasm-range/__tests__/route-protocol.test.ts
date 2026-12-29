@@ -16,10 +16,18 @@ vi.mock("@/lib/sandbox/persistent-fetcher", () => ({
   getPersistentFetcher: () => ({ fetchRange: (...a: unknown[]) => fetchRemoteRange(...a) }),
 }));
 vi.mock("@/lib/sandbox/egress-fetch", () => ({
-  EgressFetchError: class extends Error {},
+  EgressFetchError: class extends Error {
+    constructor(
+      message: string,
+      readonly kind: string
+    ) {
+      super(message);
+    }
+  },
 }));
 
 import { GET, HEAD } from "@/app/api/wasm-range/[token]/route";
+import { EgressFetchError } from "@/lib/sandbox/egress-fetch";
 import { getRangeRegistry } from "@/lib/sandbox/wasm/range-singleton";
 
 const TOTAL = 525687024;
@@ -74,6 +82,54 @@ describe("HEAD — the size probe DuckDB actually issues", () => {
   it("404s an unknown token before probing anything upstream", async () => {
     expect((await HEAD(req("bytes=0-"), ctx("ghost"))).status).toBe(404);
     expect(fetchRemoteRange).not.toHaveBeenCalled();
+  });
+});
+
+describe("HEAD — a failed size probe becomes a ZERO-byte file (#249)", () => {
+  // duckdb-wasm, with allowFullHTTPReads off, reads any non-206 HEAD as size 0:
+  // the run then dies with "too small to be a Parquet file" naming the file, not
+  // the cause. One of 512 Overture parts failed that way, twice.
+  const mintSized = (sizeBytes: number) =>
+    getRangeRegistry().register({
+      url: "https://b.s3.amazonaws.com/part-330.parquet",
+      allowlist: ["b.s3.amazonaws.com"],
+      budgetBytes: 64 * 1024 * 1024,
+      sizeBytes,
+    });
+  const Err = EgressFetchError as unknown as new (m: string, kind: string) => Error;
+
+  it("answers from the listing size with NO upstream request when the host knows it", async () => {
+    fetchRemoteRange.mockRejectedValue(new Err("boom", "transport"));
+    const res = await HEAD(req("bytes=0-"), ctx(mintSized(561_313_538)));
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-length")).toBe("561313538");
+    expect(res.headers.get("content-range")).toBe("bytes 0-561313537/561313538");
+    expect(fetchRemoteRange).not.toHaveBeenCalled();
+  });
+
+  it("retries a transient transport failure once when the size is unknown", async () => {
+    fetchRemoteRange.mockRejectedValueOnce(new Err("reset", "transport")).mockResolvedValueOnce({
+      body: Buffer.alloc(1),
+      contentRange: `bytes 0-0/${TOTAL}`,
+      total: TOTAL,
+    });
+    const res = await HEAD(req("bytes=0-"), ctx(mint()));
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-length")).toBe(String(TOTAL));
+    expect(fetchRemoteRange).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a policy refusal, which would fail identically", async () => {
+    fetchRemoteRange.mockRejectedValue(new Err("denied", "denied"));
+    const res = await HEAD(req("bytes=0-"), ctx(mint()));
+    expect(res.status).toBe(502);
+    expect(fetchRemoteRange).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a non-positive size hint and probes upstream instead", async () => {
+    const res = await HEAD(req("bytes=0-"), ctx(mintSized(0)));
+    expect(res.status).toBe(206);
+    expect(fetchRemoteRange).toHaveBeenCalledTimes(1);
   });
 });
 

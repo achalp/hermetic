@@ -257,6 +257,12 @@ describe("buildManifestWasmAliases — ranged delivery (D40, P3 items 1+2)", () 
 
     // 2 hive files + 1 single object = 3 tokens; hive alias names keep key paths.
     expect(register).toHaveBeenCalledTimes(3);
+    // Hive files carry the listing's size (#249); the single object has none to carry.
+    expect(register.mock.calls.map((c) => c[0].sizeBytes)).toEqual([
+      10_000_000,
+      12_000_000,
+      undefined,
+    ]);
     expect(built.readExprs.get("housing-gap")).toContain("hive_partitioning=true");
     // File names are NOT inlined in the expression any more — they ship as
     // staged DATA (run 60dd60f3: the model spent most of an hour echoing 521

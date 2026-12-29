@@ -180,30 +180,64 @@ export async function HEAD(req: NextRequest, ctx: { params: Promise<{ token: str
   const registry = getRangeRegistry();
   const src = registry.resolve(token);
   if (!src) return new NextResponse(null, { status: 404 });
-  if (!registry.charge(token, 1)) return new NextResponse(null, { status: 509 });
-
-  try {
-    const { total } = await getPersistentFetcher().fetchRange({
-      url: src.url,
-      allowlist: src.allowlist,
-      range: "bytes=0-0",
-      capBytes: MAX_RANGE_BYTES,
-    });
-    if (total === null) return new NextResponse(null, { status: 502 });
-    const probeRange = parseRange(req.headers.get("range"));
-    const headers: Record<string, string> = {
-      "content-type": "application/octet-stream",
-      "accept-ranges": "bytes",
-      "cache-control": "no-store",
-      // DuckDB reads Content-Length as the FILE SIZE. For its `bytes=0-` probe the
-      // range IS the whole object, so the two agree; we never claim otherwise.
-      "content-length": String(total),
-    };
-    if (!probeRange) return new NextResponse(null, { status: 200, headers });
-    const end = probeRange.end === undefined ? total - 1 : Math.min(probeRange.end, total - 1);
-    headers["content-range"] = `bytes ${probeRange.start}-${end}/${total}`;
-    return new NextResponse(null, { status: 206, headers });
-  } catch {
-    return new NextResponse(null, { status: 502 });
+  if (!registry.charge(token, 1)) {
+    logger.warn("wasm-range: size probe refused, budget exhausted", { token });
+    return new NextResponse(null, { status: 509 });
   }
+
+  const total = isKnownSize(src.sizeBytes) ? src.sizeBytes : await probeTotal(src, token);
+  if (total === null) return new NextResponse(null, { status: 502 });
+  const probeRange = parseRange(req.headers.get("range"));
+  const headers: Record<string, string> = {
+    "content-type": "application/octet-stream",
+    "accept-ranges": "bytes",
+    "cache-control": "no-store",
+    // DuckDB reads Content-Length as the FILE SIZE. For its `bytes=0-` probe the
+    // range IS the whole object, so the two agree; we never claim otherwise.
+    "content-length": String(total),
+  };
+  if (!probeRange) return new NextResponse(null, { status: 200, headers });
+  const end = probeRange.end === undefined ? total - 1 : Math.min(probeRange.end, total - 1);
+  headers["content-range"] = `bytes ${probeRange.start}-${end}/${total}`;
+  return new NextResponse(null, { status: 206, headers });
+}
+
+function isKnownSize(n: number | undefined): n is number {
+  return n !== undefined && Number.isSafeInteger(n) && n > 0;
+}
+
+/**
+ * Learn the object size with a one-byte ranged GET. A transport failure gets ONE
+ * retry: duckdb-wasm turns a failed probe into a silent zero-byte file, so a
+ * transient blip here would otherwise end the whole run (#249). A refusal
+ * (denied, redirect, cap) is not retried, because it would fail the same way.
+ * Every failure is logged: this path used to swallow its error with no trace.
+ */
+async function probeTotal(
+  src: { url: string; allowlist: string[] },
+  token: string
+): Promise<number | null> {
+  let reason = "no Content-Range total";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const { total } = await getPersistentFetcher().fetchRange({
+        url: src.url,
+        allowlist: src.allowlist,
+        range: "bytes=0-0",
+        capBytes: MAX_RANGE_BYTES,
+      });
+      if (total !== null) return total;
+      reason = "no Content-Range total";
+      break; // upstream answered but ignored the range; a retry would too
+    } catch (err) {
+      const kind = err instanceof EgressFetchError ? err.kind : "transport";
+      reason = kind;
+      if (kind !== "transport") break;
+    }
+  }
+  logger.warn("wasm-range: size probe failed; DuckDB will see this file as 0 bytes", {
+    token,
+    reason,
+  });
+  return null;
 }
