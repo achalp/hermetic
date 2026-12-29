@@ -57,6 +57,14 @@ test("upload a CSV, ask a question, get a dashboard with charts", async ({ page 
   // also role="alert" but empty, hence the text filter.)
   await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
 
+  // Wait for the ASK screen itself, not just "#home-question": both the
+  // pre-data home screen and the Ask screen render that textarea, so its
+  // visibility passed while the client was still attaching the upload (the
+  // response lands 50-250ms before isUploaded flips). An Analyze click in that
+  // window is a click on the no-data home screen, which opens the Add-data
+  // menu instead of running (#269). The ?view=data address is pushed only once
+  // the page is in the Ask state with the source attached.
+  await page.waitForURL(/[?&]view=data\b/);
   const question = page.locator("#home-question");
   await expect(question).toBeVisible();
   await question.fill(QUESTION);
