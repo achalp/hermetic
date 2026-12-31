@@ -86,7 +86,7 @@ import { getRunId } from "@/lib/run-context";
 import { lintRangeFabrication } from "@/lib/findings";
 import type { FindingEntry, FindingIssue, FindingsManifest } from "@/lib/contracts/findings";
 import { diagEvent } from "@/lib/diagnostics/run-diagnostics";
-import { WAREHOUSE_SCAN_ROW_BUDGET } from "@/lib/constants";
+import { PLANNER_MODEL, WAREHOUSE_SCAN_ROW_BUDGET } from "@/lib/constants";
 import type { SandboxRuntimeId } from "@/lib/constants";
 import type { SchemaMode } from "@/lib/contracts/data-schema";
 import type { AnalysisRequestContext, DrillDownContext } from "@/lib/contracts/analysis-request";
@@ -102,6 +102,7 @@ import { logger, serializeError, errMessage } from "@/lib/logger";
 import { rehydrateRemoteSourceFromHistory } from "@/lib/history/rehydrate-source";
 import type { ResolvedAnalysisSource } from "@/lib/pipeline/validate-request";
 import { runWarehouseQuery } from "@/lib/warehouse/run-query";
+import { selectTablesForQuestion } from "@/lib/warehouse/select-tables";
 import { storeWarehouseResult } from "@/lib/warehouse/materialize-result";
 
 /**
@@ -252,9 +253,19 @@ export async function runAskQuery(args: RunAskQueryArgs): Promise<void> {
               question,
             });
             try {
+              // Large schemas: show SQL-gen only the tables this question
+              // needs (prior turns' tables ride along). Small schemas pass
+              // through unchanged.
+              const selection = await selectTablesForQuestion({
+                tables: warehouse.tableSchemas,
+                question,
+                priorSql: priorTurns.flatMap((t) => (t.sql ? [t.sql] : [])),
+                model: PLANNER_MODEL,
+              });
               const outcome = await runWarehouseQuery({
                 signal: getRunSignal(),
-                tables: warehouse.tableSchemas,
+                tables: selection.tables,
+                schemaTables: warehouse.tableSchemas,
                 connector,
                 warehouseType: warehouse.config.type,
                 question,

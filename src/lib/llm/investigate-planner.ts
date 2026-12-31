@@ -106,6 +106,10 @@ Example with a multi-dependency step:
 
 Output ONLY the JSON object. No markdown fencing, no preamble. Emit at least 2 sub-questions, and no more than the target count given in the user prompt.`;
 
+/** Bounds for the planner's warehouse summary (a full-schema fallback can be large). */
+export const PLANNER_MAX_WAREHOUSE_TABLES = 20;
+export const PLANNER_MAX_WAREHOUSE_COLUMNS = 40;
+
 function summarizeSchemaForPlanner(
   schema: CSVSchema | null,
   warehouse?: WarehouseTableSchema[]
@@ -145,14 +149,26 @@ function summarizeSchemaForPlanner(
   }
 
   if (warehouse && warehouse.length > 0) {
+    // The caller passes the investigation's per-question table selection
+    // (lib/warehouse/select-tables.ts), so these are the RELEVANT tables, not
+    // the first N introspection happened to return. The caps only bound a
+    // full-schema fallback; they used to be 12 tables × 12 columns, which hid
+    // the needed table on any real warehouse.
+    const shown = warehouse.slice(0, PLANNER_MAX_WAREHOUSE_TABLES);
     return [
-      `Warehouse with ${warehouse.length} tables:`,
-      ...warehouse.slice(0, 12).map((t) => {
+      shown.length < warehouse.length
+        ? `Warehouse tables (${shown.length} of ${warehouse.length} shown):`
+        : `Warehouse tables relevant to this question (${warehouse.length}):`,
+      ...shown.map((t) => {
         const cols = t.columns
-          .slice(0, 12)
+          .slice(0, PLANNER_MAX_WAREHOUSE_COLUMNS)
           .map((c) => `${c.name} (${c.type})`)
           .join(", ");
-        return `  ${t.schema}.${t.name} (~${t.row_count_estimate.toLocaleString()} rows): ${cols}`;
+        const more =
+          t.columns.length > PLANNER_MAX_WAREHOUSE_COLUMNS
+            ? `, … (+${t.columns.length - PLANNER_MAX_WAREHOUSE_COLUMNS} more)`
+            : "";
+        return `  ${t.schema}.${t.name} (~${t.row_count_estimate.toLocaleString()} rows): ${cols}${more}`;
       }),
     ].join("\n");
   }

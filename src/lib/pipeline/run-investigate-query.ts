@@ -24,6 +24,8 @@ import {
 } from "@/lib/constants";
 import { getPurposeMaxSubQuestions } from "@/lib/purpose-prompts";
 import { runWarehouseQuery } from "@/lib/warehouse/run-query";
+import { selectTablesForQuestion } from "@/lib/warehouse/select-tables";
+import type { WarehouseTableSchema } from "@/lib/contracts/warehouse-schema";
 import { storeWarehouseResult } from "@/lib/warehouse/materialize-result";
 import {
   resolveLocalSource,
@@ -219,9 +221,21 @@ export async function runInvestigateQuery(args: RunInvestigateQueryArgs): Promis
         // warehouse pull materializes below. Guaranteed a string past this
         // block — downstream stages previously asserted `csvId!` per read.
         let csvId: string;
+        // The tables this investigation's SQL and planner see: chosen ONCE
+        // from the user's question (not per sub-question) so the up-front
+        // pull, the planner, the prewarmed cache and every per-step query
+        // share one schema block. Small schemas pass through unchanged.
+        let warehouseTables: WarehouseTableSchema[] | undefined;
         if (source.kind === "warehouse") {
           const { warehouse, connector } = source.warehouseState;
           emitProgress("generating_sql", 1, 99);
+          warehouseTables = (
+            await selectTablesForQuestion({
+              tables: warehouse.tableSchemas,
+              question,
+              model: PLANNER_MODEL,
+            })
+          ).tables;
 
           // Bound the scan + self-heal via the SHARED warehouse path —
           // runWarehouseQuery (scan-window from engine metadata, then
@@ -237,7 +251,8 @@ export async function runInvestigateQuery(args: RunInvestigateQueryArgs): Promis
           try {
             const outcome = await runWarehouseQuery({
               signal: getRunSignal(),
-              tables: warehouse.tableSchemas,
+              tables: warehouseTables,
+              schemaTables: warehouse.tableSchemas,
               connector,
               warehouseType: warehouse.config.type,
               question: materializationQuestion,
@@ -477,13 +492,13 @@ export async function runInvestigateQuery(args: RunInvestigateQueryArgs): Promis
 
         // ── Step 1: Plan ──
         emitProgress("planning", 1, 99);
-        // For warehouse investigations, give the planner the FULL table
-        // schemas (so sub-questions can span tables that per-step SQL will
-        // join) alongside the materialized schema.
+        // For warehouse investigations, give the planner the investigation's
+        // selected tables (FK-widened, so sub-questions can span the tables
+        // per-step SQL will join) alongside the materialized schema.
         const planResult = await generatePlan(
           question,
           stored.schema,
-          warehouseState?.warehouse.tableSchemas,
+          warehouseTables,
           PLANNER_MODEL,
           context.scope,
           context.purpose
@@ -598,7 +613,7 @@ export async function runInvestigateQuery(args: RunInvestigateQueryArgs): Promis
             ),
             warehouseState
               ? prewarmSQLGenCache(
-                  warehouseState.warehouse.tableSchemas,
+                  warehouseTables ?? warehouseState.warehouse.tableSchemas,
                   warehouseState.warehouse.config.type,
                   codeGenModel
                 )
@@ -635,7 +650,8 @@ export async function runInvestigateQuery(args: RunInvestigateQueryArgs): Promis
           // investigations leave this undefined and run Python over the shared CSV.
           warehouse: warehouseState
             ? {
-                tables: warehouseState.warehouse.tableSchemas,
+                tables: warehouseTables ?? warehouseState.warehouse.tableSchemas,
+                schemaTables: warehouseState.warehouse.tableSchemas,
                 warehouseType: warehouseState.warehouse.config.type,
                 materializationSQL: warehouseSQL,
                 executor: (sql: string) => warehouseState.connector.executeSQL(sql),
