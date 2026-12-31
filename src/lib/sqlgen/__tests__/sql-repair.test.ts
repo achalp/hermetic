@@ -22,6 +22,17 @@ const TABLES: WarehouseTableSchema[] = [
     columns: [{ name: "id", type: "int", nullable: false }],
     row_count_estimate: 100,
   } as WarehouseTableSchema,
+  // The tables the queued queries name, so the pre-execution identifier check
+  // (sql-refs.ts) sees a schema-valid query and stays out of these tests.
+  ...["t", "menu", "huge"].map(
+    (name) =>
+      ({
+        name,
+        schema: "public",
+        columns: [{ name: "id", type: "int", nullable: false }],
+        row_count_estimate: 100,
+      }) as WarehouseTableSchema
+  ),
 ];
 
 function queueSQL(...sqls: string[]) {
@@ -234,5 +245,73 @@ describe("generateSQLWithRepair", () => {
       execute,
     });
     expect(out.sql).toBe("SELECT full");
+  });
+
+  describe("advisory pre-execution checks (identifiers, fan-out)", () => {
+    const repairPrompt = (call: number): string =>
+      JSON.stringify(generateTextMock.mock.calls[call]?.[0] ?? "");
+
+    it("repairs an unknown column BEFORE the warehouse sees the query", async () => {
+      queueSQL("SELECT p.nope FROM posts p", "SELECT p.id FROM posts p");
+      const execute = vi.fn().mockResolvedValue("id\n1");
+      const out = await generateSQLWithRepair({
+        tables: TABLES,
+        question: "q",
+        warehouseType: "bigquery",
+        execute,
+      });
+      expect(out.sql).toBe("SELECT p.id FROM posts p");
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledWith("SELECT p.id FROM posts p");
+      expect(repairPrompt(1)).toMatch(/column p\.nope does not exist on table posts/);
+    });
+
+    it("validates against schemaTables, not only the tables the model was shown", async () => {
+      queueSQL("SELECT * FROM t");
+      const execute = vi.fn().mockResolvedValue("id\n1");
+      await generateSQLWithRepair({
+        tables: [TABLES[0]], // shown: posts only
+        schemaTables: TABLES, // t exists in the full schema
+        question: "q",
+        warehouseType: "postgresql",
+        execute,
+      });
+      expect(generateTextMock).toHaveBeenCalledTimes(1); // no repair
+      expect(execute).toHaveBeenCalledWith("SELECT * FROM t");
+    });
+
+    it("gives a check that keeps firing ONE repair, then lets the engine decide", async () => {
+      // The model insists the table exists (e.g. a real view introspection missed).
+      queueSQL("SELECT * FROM missing_view", "SELECT * FROM missing_view");
+      const execute = vi.fn().mockResolvedValue("id\n1");
+      const out = await generateSQLWithRepair({
+        tables: TABLES,
+        question: "q",
+        warehouseType: "postgresql",
+        execute,
+      });
+      expect(out.sql).toBe("SELECT * FROM missing_view");
+      expect(generateTextMock).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not spend the engine-error repair budget", async () => {
+      // advisory repair, then two engine-error repairs: all still allowed with maxRepairs 2
+      queueSQL("SELECT * FROM nope", "SELECT a FROM t", "SELECT b FROM t", "SELECT c FROM t");
+      const execute = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("syntax error"))
+        .mockRejectedValueOnce(new Error("syntax error"))
+        .mockResolvedValueOnce("id\n1");
+      const out = await generateSQLWithRepair({
+        tables: TABLES,
+        question: "q",
+        warehouseType: "postgresql",
+        execute,
+        maxRepairs: 2,
+      });
+      expect(out.sql).toBe("SELECT c FROM t");
+      expect(execute).toHaveBeenCalledTimes(3);
+    });
   });
 });

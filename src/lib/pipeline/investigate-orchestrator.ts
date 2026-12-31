@@ -164,8 +164,12 @@ export interface InvestigateProgressEvent {
 
 /** Everything the per-step SQL path needs, grouped (see OrchestrateOptions.warehouse). */
 export interface WarehousePerStepOptions {
-  /** Warehouse table schemas (also given to the re-planner for cross-table sub-questions). */
+  /** Warehouse table schemas (also given to the re-planner for cross-table
+   *  sub-questions) — the investigation's per-question selection when one ran. */
   tables: WarehouseTableSchema[];
+  /** The full introspected schema, for the pre-execution identifier check
+   *  (a real table the selection left out is not an error). */
+  schemaTables?: WarehouseTableSchema[];
   warehouseType: WarehouseType;
   /** Runs a SQL string against the warehouse and resolves with CSV content. */
   executor: (sql: string) => Promise<string>;
@@ -297,6 +301,7 @@ async function runPerStepSQL(
 
   const outcome = await generateSQLWithRepair({
     tables: warehouse.tables,
+    schemaTables: warehouse.schemaTables,
     question: sqlQuestion,
     warehouseType: warehouse.warehouseType,
     model: options.model,

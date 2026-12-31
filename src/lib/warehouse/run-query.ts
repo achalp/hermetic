@@ -82,7 +82,10 @@ export async function scanWindowHint(args: {
  * recovery, and neither caller has a cheaper fallback than fixing it here.
  */
 export async function runWarehouseQuery(args: {
+  /** Tables shown to SQL generation (the per-question selection when one ran). */
   tables: WarehouseTableSchema[];
+  /** The full introspected schema the identifier check validates against. */
+  schemaTables?: WarehouseTableSchema[];
   connector: WarehouseConnector;
   /** The run's stop signal (L3 fix: every connector implements SERVER-side
    *  cancellation — pg_cancel_backend, BigQuery job.cancel, ClickHouse HTTP
@@ -112,6 +115,7 @@ export async function runWarehouseQuery(args: {
   });
   const outcome = await generateSQLWithRepair({
     tables: args.tables,
+    schemaTables: args.schemaTables,
     question: args.question + hint,
     warehouseType: args.warehouseType,
     model: args.model,

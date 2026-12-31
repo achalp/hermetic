@@ -4,6 +4,7 @@ import { getModel, cachedSystem, cachedText, getActiveProvider } from "@/lib/llm
 import { LLM_MAX_OUTPUT_TOKENS, WAREHOUSE_LARGE_JOIN_ROWS } from "@/lib/constants";
 import { getActiveModels } from "@/lib/runtime-config";
 import { checkAggregateInputLimit, checkUnboundedLargeJoin } from "@/lib/warehouse/sql-guard";
+import { checkIdentifiers, checkJoinFanOut } from "@/lib/warehouse/sql-refs";
 import { logger, errMessage } from "@/lib/logger";
 import type { ConversationTurn } from "@/lib/contracts/storage-types";
 import type { WarehouseType } from "@/lib/contracts/connection-configs";
@@ -334,7 +335,11 @@ function isConnectivityError(message: string): boolean {
 }
 
 export async function generateSQLWithRepair<T>(args: {
+  /** The tables the model is shown (the per-question selection, when one ran). */
   tables: WarehouseTableSchema[];
+  /** The FULL introspected schema the identifier check validates against —
+   *  a real table the selection left out is not an error. Defaults to `tables`. */
+  schemaTables?: WarehouseTableSchema[];
   question: string;
   warehouseType: WarehouseType;
   execute: (sql: string) => Promise<T>;
@@ -365,18 +370,41 @@ export async function generateSQLWithRepair<T>(args: {
 
   let lastAnnotated = "";
   let repairsTried = 0;
-  for (let attempt = 0; attempt <= maxRepairs; attempt++) {
+  // Advisory guards (static identifier / fan-out checks) each get ONE repair,
+  // which does not count against maxRepairs; if the repaired SQL still trips
+  // the same guard, the engine decides. A static check that is wrong about a
+  // query then costs one LLM call, never the run.
+  const advisoryUsed = new Set<string>();
+  const advisoryMsg = (): string | null => {
+    for (const [kind, check] of [
+      ["identifiers", () => checkIdentifiers(sql, args.schemaTables ?? args.tables)],
+      ["fan_out", () => checkJoinFanOut(sql, args.schemaTables ?? args.tables)],
+    ] as const) {
+      if (advisoryUsed.has(kind)) continue;
+      const msg = check();
+      if (msg) {
+        advisoryUsed.add(kind);
+        logger.info("Warehouse SQL: pre-execution check fired", { check: kind });
+        return msg;
+      }
+    }
+    return null;
+  };
+  for (let attempt = 0; attempt <= maxRepairs + advisoryUsed.size; attempt++) {
     try {
       // Pre-execution guards: reject a wrong-but-valid query the engine would run
       // happily, deterministically, so the repair loop fixes it BEFORE we spend a
       // warehouse query. (1) an aggregate over an unordered-LIMIT sample; (2) a
-      // CROSS / non-equi / self join over a large base table (O(n²) — won't scale).
+      // CROSS / non-equi / self join over a large base table (O(n²) — won't scale);
+      // then the advisory checks (3) identifiers missing from the schema and
+      // (4) SUM/AVG inflated by a one-to-many join.
       const guardMsg =
         (!/\bselect\b/i.test(sql)
           ? "You returned an explanation / reasoning, not a SQL query. Respond with ONLY the SQL — no preamble, no commentary, no plan. Start at SELECT or WITH."
           : null) ??
         checkAggregateInputLimit(sql) ??
-        checkUnboundedLargeJoin(sql, args.tables, WAREHOUSE_LARGE_JOIN_ROWS);
+        checkUnboundedLargeJoin(sql, args.tables, WAREHOUSE_LARGE_JOIN_ROWS) ??
+        advisoryMsg();
       if (guardMsg) throw new Error(guardMsg);
 
       args.onAttempt?.(attempt, "executing");
@@ -418,7 +446,7 @@ export async function generateSQLWithRepair<T>(args: {
         });
         break;
       }
-      if (attempt === maxRepairs) break;
+      if (attempt >= maxRepairs + advisoryUsed.size) break;
       args.onAttempt?.(attempt + 1, "repairing");
       repairsTried++;
       sql = await repairSQL({

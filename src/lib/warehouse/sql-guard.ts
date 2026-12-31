@@ -97,7 +97,7 @@ export function assertReadOnlySql(sql: string): void {
 }
 
 /** Blank out string literals and comments so keywords inside them don't match. */
-function stripNoise(sql: string): string {
+export function stripNoise(sql: string): string {
   return sql
     .replace(/\/\*[\s\S]*?\*\//g, " ") // block comments
     .replace(/--[^\n]*/g, " ") // line comments
