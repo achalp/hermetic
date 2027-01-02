@@ -47,20 +47,44 @@ export async function scanWindowHint(args: {
       args.tables,
       args.model ?? PLANNER_MODEL
     );
-    if (!scope || !args.connector.getScanSafeWindow) return "";
+    if (!scope) return "";
+    // A period the QUESTION names ("last month") defines what the answer must
+    // cover; the metadata-sized window only bounds open-ended questions. The
+    // budget window used to win unconditionally, so "last month" was answered
+    // over the last ~2 weeks (playground run, 2027-01-02).
+    const period = scope.period;
+    const periodHint = period
+      ? `\nQUESTION PERIOD: the question asks about ${period.start} to ${period.end} (inclusive, resolved from today's date). ` +
+        `Filter the primary table's date column (\`${scope.dateColumn}\` on \`${scope.table}\`) to exactly >= '${period.start}' AND <= '${period.end}'. ` +
+        `Do NOT substitute a different or shorter window.`
+      : "";
+    if (!args.connector.getScanSafeWindow) return periodHint;
     const win = await args.connector.getScanSafeWindow(
       scope.table,
       scope.dateColumn,
       args.scanRowBudget
     );
-    if (!win) return "";
+    if (!win) return periodHint;
     logger.info("Warehouse scan window", {
       table: scope.table,
       column: win.column,
       start: win.start,
       end: win.end,
       estimatedRows: win.estimatedRows,
+      questionPeriod: period,
     });
+    if (period) {
+      // Inside the scan-safe range: nothing to add. Wider: keep the period,
+      // make the query cheaper, and disclose if it still has to be cut. The
+      // budget window's dates are deliberately NOT repeated: stated next to
+      // the period, they invite the model to answer over them instead.
+      if (period.start.slice(0, 10) >= win.start.slice(0, 10)) return periodHint;
+      return (
+        periodHint +
+        ` COST: that period is larger than the engine's scan budget for this table (the budget covers only the most recent ~${win.estimatedRows.toLocaleString()} rows), so keep the scan cheap: aggregate server-side (GROUP BY) and select only the columns you need. ` +
+        `If the engine still rejects the scan and you must cover less than the question's period, add a constant \`analysis_scope\` column stating the period actually covered — never answer a shorter period silently.`
+      );
+    }
     // Bind the window to the table it was sized FOR. The scope picker chooses one
     // primary table, but the query may target a DIFFERENT table (or a join), and
     // applying one table's partition window to another's column returns zero rows.

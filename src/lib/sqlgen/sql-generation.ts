@@ -4,7 +4,11 @@ import { getModel, cachedSystem, cachedText, getActiveProvider } from "@/lib/llm
 import { LLM_MAX_OUTPUT_TOKENS, WAREHOUSE_LARGE_JOIN_ROWS } from "@/lib/constants";
 import { getActiveModels } from "@/lib/runtime-config";
 import { checkAggregateInputLimit, checkUnboundedLargeJoin } from "@/lib/warehouse/sql-guard";
-import { checkIdentifiers, checkJoinFanOut } from "@/lib/warehouse/sql-refs";
+import {
+  checkAggregateStateColumns,
+  checkIdentifiers,
+  checkJoinFanOut,
+} from "@/lib/warehouse/sql-refs";
 import { logger, errMessage } from "@/lib/logger";
 import type { ConversationTurn } from "@/lib/contracts/storage-types";
 import type { WarehouseType } from "@/lib/contracts/connection-configs";
@@ -379,6 +383,7 @@ export async function generateSQLWithRepair<T>(args: {
     for (const [kind, check] of [
       ["identifiers", () => checkIdentifiers(sql, args.schemaTables ?? args.tables)],
       ["fan_out", () => checkJoinFanOut(sql, args.schemaTables ?? args.tables)],
+      ["agg_state", () => checkAggregateStateColumns(sql, args.schemaTables ?? args.tables)],
     ] as const) {
       if (advisoryUsed.has(kind)) continue;
       const msg = check();
@@ -397,7 +402,9 @@ export async function generateSQLWithRepair<T>(args: {
       // warehouse query. (1) an aggregate over an unordered-LIMIT sample; (2) a
       // CROSS / non-equi / self join over a large base table (O(n²) — won't scale);
       // then the advisory checks (3) identifiers missing from the schema and
-      // (4) SUM/AVG inflated by a one-to-many join.
+      // (4) SUM/AVG inflated by a one-to-many join, (5) a ClickHouse partial-
+      // aggregate column (SimpleAggregateFunction / AggregateFunction) read
+      // without merging.
       const guardMsg =
         (!/\bselect\b/i.test(sql)
           ? "You returned an explanation / reasoning, not a SQL query. Respond with ONLY the SQL — no preamble, no commentary, no plan. Start at SELECT or WITH."

@@ -385,3 +385,116 @@ export function checkJoinFanOut(rawSql: string, tables: WarehouseTableSchema[]):
   }
   return null;
 }
+
+// ── ClickHouse aggregate-state columns ──────────────────────────────────────
+
+/** `SimpleAggregateFunction(sum, UInt64)` → {kind: "simple", fn: "sum"}. */
+function aggStateType(type: string): { kind: "simple" | "state"; fn: string } | null {
+  const m =
+    /^\s*(?:Nullable\()?\s*(SimpleAggregateFunction|AggregateFunction)\(\s*([A-Za-z_]\w*)/.exec(
+      type
+    );
+  if (!m) return null;
+  return { kind: m[1] === "SimpleAggregateFunction" ? "simple" : "state", fn: m[2] };
+}
+
+/**
+ * Names of the calls enclosing offset `at`, innermost first, up to the
+ * enclosing SELECT scope: `sum(toFloat64(x))` → ["tofloat64", "sum"].
+ */
+function enclosingCalls(sql: string, at: number): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    const c = sql[i];
+    if (c === ")") depth++;
+    else if (c === "(") {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      if (/^\s*(select|with)\b/i.test(sql.slice(i + 1, i + 16))) break; // scope boundary
+      const m = /([A-Za-z_]\w*)\s*$/.exec(sql.slice(Math.max(0, i - 64), i));
+      if (m) out.push(m[1].toLowerCase());
+    }
+  }
+  return out;
+}
+
+/**
+ * ClickHouse Aggregating/SummingMergeTree tables store PARTIAL aggregates: a
+ * key has several rows until background merges run, and may never be fully
+ * merged. Reading such a column as if it were a plain value silently
+ * under-counts (observed on the public playground: bluesky.likes_per_user had
+ * 8.55M rows for 7.27M users; the top user's likes came out 2% low).
+ *   - SimpleAggregateFunction(f, T) columns must be read through f(col) with
+ *     GROUP BY (or from the table with FINAL);
+ *   - AggregateFunction(f, …) states through fMerge(col) with GROUP BY —
+ *     finalizeAggregation(col) finalizes each partial row on its own.
+ * Precision rules: only columns whose type says so; only occurrences in the
+ * SELECT scope that references the table; a name that is also a SELECT alias
+ * anywhere in the query is skipped; a table read with FINAL is skipped.
+ */
+export function checkAggregateStateColumns(
+  rawSql: string,
+  tables: WarehouseTableSchema[]
+): string | null {
+  const sql = stripNoise(rawSql);
+  const byName = tableIndex(tables);
+  const refs = extractTableRefs(sql);
+  const { scopeAt } = scopeIndex(sql);
+
+  for (const r of refs) {
+    const t = byName.get(r.key);
+    if (!t || !isCheckable(r)) continue;
+    if (/^\s*FINAL\b/i.test(sql.slice(r.span[1]))) continue;
+    // Other tables in the same scope, for ambiguity of unqualified names.
+    const peers = refs
+      .filter((x) => x !== r && x.scope === r.scope)
+      .map((x) => byName.get(x.key))
+      .filter((x): x is WarehouseTableSchema => !!x && x !== t);
+
+    for (const c of t.columns) {
+      const st = aggStateType(c.type);
+      if (!st) continue;
+      const name = c.name;
+      const esc = name.replace(/[^\w]/g, "\\$&");
+      // A SELECT alias of the same name (with or without AS) makes bare
+      // occurrences ambiguous — e.g. `sum(likes) AS likes … ORDER BY likes`.
+      if (new RegExp(`(?:\\bAS\\s+|\\)\\s+)\`?${esc}\`?(?![\\w(])`, "i").test(sql)) continue;
+      const qualifiers = new Set([r.key, ...(r.alias ? [r.alias] : [])]);
+      const unqualifiedOk = !peers.some((p) => p.columns.some((pc) => pc.name === name));
+      const occ = new RegExp(
+        `(^|[^\\w$.])(?:([A-Za-z_]\\w*)\\s*\\.\\s*)?\`?${esc}\`?(?![\\w(])`,
+        "g"
+      );
+      for (let m; (m = occ.exec(sql));) {
+        const at = m.index + m[1].length;
+        if (scopeAt[at] !== r.scope) continue;
+        if (at >= r.span[0] && at < r.span[1]) continue;
+        const q = m[2]?.toLowerCase();
+        if (q ? !qualifiers.has(q) : !unqualifiedOk) continue;
+        const calls = enclosingCalls(sql, at);
+        const f = st.fn.toLowerCase();
+        const ok = calls.some((fn) =>
+          st.kind === "simple" ? fn.startsWith(f) : fn.startsWith(f) && /merge(state)?$/.test(fn)
+        );
+        if (ok) continue;
+        const fn = calls[0] ?? "";
+        const shown = `${m[2] ? `${m[2]}.` : ""}${name}`;
+        return st.kind === "simple"
+          ? `Column ${shown} of ${t.name} is ${c.type}: ${t.name} stores UNMERGED partial rows (a key can have several ` +
+              `rows until background merges run), so reading ${name} directly under-counts. Re-aggregate it: ` +
+              `${st.fn}(${name}) with GROUP BY the table's key (do this in a subquery BEFORE any join, and filter ` +
+              `with HAVING, not WHERE, on the merged value), or read FROM ${t.name} FINAL.`
+          : `Column ${shown} of ${t.name} is ${c.type}, a partial aggregate STATE: merge it with ` +
+              `${st.fn}Merge(${name}) and GROUP BY the table's key (in a subquery before any join). ` +
+              (fn === "finalizeaggregation"
+                ? `finalizeAggregation() finalizes each partial row separately and gives wrong totals here. `
+                : "") +
+              `Do not read the state column directly.`;
+      }
+    }
+  }
+  return null;
+}

@@ -61,6 +61,69 @@ describe("scanWindowHint", () => {
     expect(hint).toContain("2023-10-20");
   });
 
+  describe("a period the question names", () => {
+    const win = {
+      column: "event_date",
+      start: "2026-12-16",
+      end: "2027-01-01",
+      estimatedRows: 99_000_000,
+    };
+
+    it("binds the query to the question's period, not the budget window (playground: 'last month')", async () => {
+      // Regression: the budget window used to win, so "last month" (December)
+      // was answered over Dec 16 – Jan 1.
+      mockedScope.mockResolvedValue({
+        table: "checks",
+        dateColumn: "event_date",
+        period: { start: "2026-12-01", end: "2026-12-31" },
+      });
+      const hint = await scanWindowHint({
+        question: "top tickers last month",
+        tables: TABLES,
+        connector: { getScanSafeWindow: vi.fn().mockResolvedValue(win) },
+        scanRowBudget: 100_000_000,
+      });
+      expect(hint).toContain(">= '2026-12-01' AND <= '2026-12-31'");
+      expect(hint).not.toContain("SCAN BUDGET");
+      expect(hint).not.toContain("2026-12-16");
+      expect(hint).toMatch(/COST: that period is larger than the engine's scan budget/);
+      expect(hint).toMatch(/analysis_scope/);
+    });
+
+    it("adds no cost note when the period sits inside the scan-safe window", async () => {
+      mockedScope.mockResolvedValue({
+        table: "checks",
+        dateColumn: "event_date",
+        period: { start: "2026-12-20", end: "2026-12-31" },
+      });
+      const hint = await scanWindowHint({
+        question: "q",
+        tables: TABLES,
+        connector: { getScanSafeWindow: vi.fn().mockResolvedValue(win) },
+        scanRowBudget: 100_000_000,
+      });
+      expect(hint).toContain("QUESTION PERIOD");
+      expect(hint).not.toContain("COST");
+    });
+
+    it("still states the period when no window can be sized", async () => {
+      mockedScope.mockResolvedValue({
+        table: "checks",
+        dateColumn: "event_date",
+        period: { start: "2025-01-01", end: "2025-12-31" },
+      });
+      for (const connector of [{}, { getScanSafeWindow: vi.fn().mockResolvedValue(null) }]) {
+        const hint = await scanWindowHint({
+          question: "q",
+          tables: TABLES,
+          connector,
+          scanRowBudget: 1,
+        });
+        expect(hint).toContain(">= '2025-01-01' AND <= '2025-12-31'");
+      }
+    });
+  });
+
   it("never throws — a scope/metadata error yields no hint", async () => {
     mockedScope.mockRejectedValue(new Error("boom"));
     const hint = await scanWindowHint({

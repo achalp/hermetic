@@ -49,4 +49,34 @@ describe("pickMaterializationScope", () => {
     generateTextMock.mockRejectedValueOnce(new Error("boom"));
     expect(await pickMaterializationScope("q", TABLES)).toBeNull();
   });
+
+  it("returns the period the question names, resolved against the injected today", async () => {
+    generateTextMock.mockResolvedValueOnce({
+      text: '{"table":"checks","dateColumn":"check_start_time","period":{"start":"2026-12-01","end":"2026-12-31"}}',
+    });
+    const scope = await pickMaterializationScope("failures last month", TABLES, "m", "2027-01-02");
+    expect(scope).toEqual({
+      table: "checks",
+      dateColumn: "check_start_time",
+      period: { start: "2026-12-01", end: "2026-12-31" },
+    });
+    const prompt = String((generateTextMock.mock.calls[0][0] as { prompt: string }).prompt);
+    expect(prompt).toContain("Today's date: 2027-01-02");
+  });
+
+  it("drops a malformed or inverted period but keeps the scope", async () => {
+    for (const period of [
+      '{"start":"Dec 2026","end":"2026-12-31"}',
+      '{"start":"2026-12-31","end":"2026-12-01"}',
+      "null",
+    ]) {
+      generateTextMock.mockResolvedValueOnce({
+        text: `{"table":"checks","dateColumn":"check_start_time","period":${period}}`,
+      });
+      expect(await pickMaterializationScope("q", TABLES)).toEqual({
+        table: "checks",
+        dateColumn: "check_start_time",
+      });
+    }
+  });
 });
