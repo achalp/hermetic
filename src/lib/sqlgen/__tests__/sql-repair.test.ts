@@ -295,6 +295,31 @@ describe("generateSQLWithRepair", () => {
       expect(execute).toHaveBeenCalledTimes(1);
     });
 
+    it("repairs a ClickHouse partial-aggregate read before it runs", async () => {
+      const likes = {
+        name: "likes_per_user",
+        schema: "bluesky",
+        columns: [
+          { name: "did", type: "String", nullable: false },
+          { name: "likes", type: "SimpleAggregateFunction(sum, UInt64)", nullable: false },
+        ],
+        row_count_estimate: 8_548_150,
+      } as WarehouseTableSchema;
+      const fixed =
+        "SELECT did, sum(likes) AS n FROM likes_per_user GROUP BY did ORDER BY n DESC LIMIT 10";
+      queueSQL("SELECT did, likes FROM likes_per_user ORDER BY likes DESC LIMIT 10", fixed);
+      const execute = vi.fn().mockResolvedValue("did,n\nx,1");
+      const out = await generateSQLWithRepair({
+        tables: [likes],
+        question: "q",
+        warehouseType: "clickhouse",
+        execute,
+      });
+      expect(out.sql).toBe(fixed);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(repairPrompt(1)).toMatch(/UNMERGED partial rows/);
+    });
+
     it("does not spend the engine-error repair budget", async () => {
       // advisory repair, then two engine-error repairs: all still allowed with maxRepairs 2
       queueSQL("SELECT * FROM nope", "SELECT a FROM t", "SELECT b FROM t", "SELECT c FROM t");
